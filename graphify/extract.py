@@ -2619,20 +2619,50 @@ def extract_verilog(path: Path) -> dict:
     return {"nodes": nodes, "edges": edges}
 
 
-def extract_sql(path: Path) -> dict:
-    """Extract tables, views, functions, and relationships from .sql files via tree-sitter."""
-    try:
-        import tree_sitter_sql as tssql
-        from tree_sitter import Language, Parser
-    except ImportError:
-        return {"nodes": [], "edges": [], "error": "tree_sitter_sql not installed. Run: pip install tree-sitter-sql"}
+def _normalize_sql_name(raw: str) -> str:
+    """Strip brackets and schema prefix from SQL identifiers: [dbo].[Proc] → Proc"""
+    name = raw.strip().strip("[]")
+    if "." in name:
+        name = name.rsplit(".", 1)[-1].strip("[]")
+    return name
 
+
+_EXEC_RE = re.compile(
+    r"(?:EXEC|EXECUTE)\s+(?:@\w+\s*=\s*)?(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+    re.IGNORECASE,
+)
+_INSERT_RE = re.compile(
+    r"INSERT\s+(?:INTO\s+)?(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+    re.IGNORECASE,
+)
+_UPDATE_RE = re.compile(
+    r"UPDATE\s+(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+    re.IGNORECASE,
+)
+_DELETE_RE = re.compile(
+    r"DELETE\s+(?:FROM\s+)?(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+    re.IGNORECASE,
+)
+_PARAM_RE = re.compile(
+    r"(@\w+)\s+([\w()]+(?:\([\d,]+\))?)",
+    re.IGNORECASE,
+)
+_TEMP_TABLE_RE = re.compile(
+    r"(?:CREATE\s+TABLE|INTO)\s+(#\w+|@\w+)",
+    re.IGNORECASE,
+)
+
+
+def extract_sql(path: Path) -> dict:
+    """Extract tables, views, functions, stored procedures, EXEC calls,
+    INSERT/UPDATE/DELETE targets, parameters, and temp tables from .sql files.
+
+    Uses regex-based extraction as the primary strategy since tree-sitter-sql
+    does not support T-SQL (MSSQL) syntax reliably. Falls back to tree-sitter
+    for standard SQL when available and the parse succeeds without errors.
+    """
     try:
-        language = Language(tssql.language())
-        parser = Parser(language)
         source = path.read_bytes()
-        tree = parser.parse(source)
-        root = tree.root_node
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
 
@@ -2643,21 +2673,13 @@ def extract_sql(path: Path) -> dict:
                            "source_file": str_path, "source_location": None}]
     edges: list[dict] = []
     seen_ids: set[str] = {file_nid}
-    table_nids: dict[str, str] = {}  # name → nid for reference resolution
+    table_nids: dict[str, str] = {}
+    proc_nids: dict[str, str] = {}
 
-    def _read(n) -> str:
-        return source[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
-
-    def _obj_name(n) -> str | None:
-        for c in n.children:
-            if c.type == "object_reference":
-                return _read(c)
-        return None
-
-    def _add_node(nid: str, label: str, line: int) -> None:
+    def _add_node(nid: str, label: str, line: int, file_type: str = "code") -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
-            nodes.append({"id": nid, "label": label, "file_type": "code",
+            nodes.append({"id": nid, "label": label, "file_type": file_type,
                            "source_file": str_path, "source_location": f"L{line}"})
             edges.append({"source": file_nid, "target": nid, "relation": "contains",
                            "confidence": "EXTRACTED", "source_file": str_path,
@@ -2668,107 +2690,318 @@ def extract_sql(path: Path) -> dict:
                        "confidence": "EXTRACTED", "source_file": str_path,
                        "source_location": f"L{line}", "weight": 1.0})
 
-    def walk(node) -> None:
-        t = node.type
-        line = node.start_point[0] + 1
+    def _get_or_create_table(name: str, line: int) -> str:
+        norm = _normalize_sql_name(name).lower()
+        if norm in table_nids:
+            return table_nids[norm]
+        nid = _make_id(stem, norm)
+        _add_node(nid, _normalize_sql_name(name), line)
+        table_nids[norm] = nid
+        return nid
 
-        if t == "create_table":
-            name = _obj_name(node)
-            if name:
-                nid = _make_id(stem, name)
-                _add_node(nid, name, line)
-                table_nids[name.lower()] = nid
-                # Foreign key REFERENCES
-                for col in node.children:
-                    if col.type == "column_definitions":
-                        for cd in col.children:
-                            if cd.type != "column_definition":
-                                continue
-                            ref_name: str | None = None
-                            found_ref = False
-                            for cc in cd.children:
-                                if cc.type == "keyword_references":
-                                    found_ref = True
-                                elif found_ref and cc.type == "object_reference":
-                                    ref_name = _read(cc)
-                                    break
-                            if ref_name:
-                                ref_nid = _make_id(stem, ref_name)
-                                _add_edge(nid, ref_nid, "references", line)
+    def _get_or_create_proc(name: str, line: int) -> str:
+        norm = _normalize_sql_name(name).lower()
+        if norm in proc_nids:
+            return proc_nids[norm]
+        nid = _make_id(stem, norm)
+        _add_node(nid, f"{_normalize_sql_name(name)}()", line)
+        proc_nids[norm] = nid
+        return nid
 
-        elif t == "create_view":
-            name = _obj_name(node)
-            if name:
-                nid = _make_id(stem, name)
-                _add_node(nid, name, line)
-                table_nids[name.lower()] = nid
-                # FROM/JOIN table references inside view body
-                _walk_from_refs(node, nid, line)
+    source_text = source.decode("utf-8", errors="replace")
+    source_lines = source_text.splitlines()
 
-        elif t == "create_function":
-            name = _obj_name(node)
-            if name:
-                nid = _make_id(stem, name)
-                _add_node(nid, f"{name}()", line)
-                _walk_from_refs(node, nid, line)
+    # --- Phase 1: Extract CREATE PROCEDURE/FUNCTION/TABLE/VIEW definitions ---
+    _CREATE_PROC_RE = re.compile(
+        r"CREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\s+(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+        re.IGNORECASE,
+    )
+    _CREATE_FUNC_RE = re.compile(
+        r"CREATE\s+(?:OR\s+ALTER\s+)?FUNCTION\s+(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+        re.IGNORECASE,
+    )
+    _CREATE_TABLE_RE = re.compile(
+        r"CREATE\s+TABLE\s+(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+        re.IGNORECASE,
+    )
+    _CREATE_VIEW_RE = re.compile(
+        r"CREATE\s+(?:OR\s+ALTER\s+)?VIEW\s+(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+        re.IGNORECASE,
+    )
 
-        elif t == "create_procedure":
-            name = _obj_name(node)
-            if name:
-                nid = _make_id(stem, name)
-                _add_node(nid, f"{name}()", line)
-                _walk_from_refs(node, nid, line)
+    # Track proc/func bodies: (start_line, proc_nid)
+    proc_starts: list[tuple[int, str]] = []
 
-        elif t == "alter_table":
-            name = _obj_name(node)
-            if name:
-                src_nid = table_nids.get(name.lower())
-                if not src_nid:
-                    src_nid = _make_id(stem, name)
-                    _add_node(src_nid, name, line)
-                    table_nids[name.lower()] = src_nid
+    for i, line_text in enumerate(source_lines, 1):
+        m = _CREATE_PROC_RE.search(line_text)
+        if m:
+            name = _normalize_sql_name(m.group(1))
+            nid = _get_or_create_proc(name, i)
+            proc_starts.append((i, nid))
+            continue
+        m = _CREATE_FUNC_RE.search(line_text)
+        if m:
+            name = _normalize_sql_name(m.group(1))
+            nid = _get_or_create_proc(name, i)
+            proc_starts.append((i, nid))
+            continue
+        m = _CREATE_TABLE_RE.search(line_text)
+        if m:
+            name = _normalize_sql_name(m.group(1))
+            if not name.startswith(("#", "@")):
+                _get_or_create_table(name, i)
+            continue
+        m = _CREATE_VIEW_RE.search(line_text)
+        if m:
+            name = _normalize_sql_name(m.group(1))
+            _get_or_create_table(name, i)
+
+    # Build proc line ranges
+    proc_line_ranges: list[tuple[int, int, str]] = []
+    for idx, (start, nid) in enumerate(proc_starts):
+        end = proc_starts[idx + 1][0] - 1 if idx + 1 < len(proc_starts) else len(source_lines)
+        proc_line_ranges.append((start, end, nid))
+
+    def _proc_at_line(line_num: int) -> str | None:
+        for start, end, nid in proc_line_ranges:
+            if start <= line_num <= end:
+                return nid
+        return None
+
+    # --- Phase 2: Extract relationships ---
+    existing_edges_set: set[tuple[str, str, str]] = set()
+
+    def _add_edge_dedup(src: str, tgt: str, relation: str, line: int) -> None:
+        key = (src, tgt, relation)
+        if key not in existing_edges_set:
+            existing_edges_set.add(key)
+            _add_edge(src, tgt, relation, line)
+
+    for i, line_text in enumerate(source_lines, 1):
+        proc_ctx = _proc_at_line(i)
+
+        # EXEC calls
+        m = _EXEC_RE.search(line_text)
+        if m and proc_ctx:
+            callee_name = _normalize_sql_name(m.group(1))
+            if callee_name.lower() not in ("sp_executesql",):
+                callee_nid = _get_or_create_proc(callee_name, i)
+                _add_edge_dedup(proc_ctx, callee_nid, "executes", i)
+
+        # FROM/JOIN reads
+        from_joins = re.finditer(
+            r"(?:FROM|JOIN)\s+(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+            line_text, re.IGNORECASE,
+        )
+        for fm in from_joins:
+            tbl_name = _normalize_sql_name(fm.group(1))
+            if tbl_name.lower() not in ("set", "where", "as", "on", "and", "or", "select") \
+               and not tbl_name.startswith(("#", "@")):
+                caller = proc_ctx or file_nid
+                tbl_nid = _get_or_create_table(tbl_name, i)
+                _add_edge_dedup(caller, tbl_nid, "reads_from", i)
+
+        # INSERT
+        m = _INSERT_RE.search(line_text)
+        if m and proc_ctx:
+            tbl_name = _normalize_sql_name(m.group(1))
+            if not tbl_name.startswith(("#", "@")) \
+               and tbl_name.lower() not in ("set", "from", "where", "select"):
+                tbl_nid = _get_or_create_table(tbl_name, i)
+                _add_edge_dedup(proc_ctx, tbl_nid, "writes_to", i)
+
+        # UPDATE
+        m = _UPDATE_RE.search(line_text)
+        if m and proc_ctx:
+            tbl_name = _normalize_sql_name(m.group(1))
+            if not tbl_name.startswith(("#", "@")) \
+               and tbl_name.lower() not in ("set", "from", "where", "select", "statistics"):
+                tbl_nid = _get_or_create_table(tbl_name, i)
+                _add_edge_dedup(proc_ctx, tbl_nid, "writes_to", i)
+
+        # DELETE
+        m = _DELETE_RE.search(line_text)
+        if m and proc_ctx:
+            tbl_name = _normalize_sql_name(m.group(1))
+            if not tbl_name.startswith(("#", "@")) \
+               and tbl_name.lower() not in ("set", "from", "where", "select"):
+                tbl_nid = _get_or_create_table(tbl_name, i)
+                _add_edge_dedup(proc_ctx, tbl_nid, "deletes_from", i)
+
+    # --- Phase 3: Temp tables ---
+    for i, line_text in enumerate(source_lines, 1):
+        m = _TEMP_TABLE_RE.search(line_text)
+        if m:
+            temp_name = m.group(1)
+            temp_nid = _make_id(stem, temp_name)
+            if temp_nid not in seen_ids:
+                seen_ids.add(temp_nid)
+                nodes.append({"id": temp_nid, "label": temp_name, "file_type": "temp_table",
+                              "source_file": str_path, "source_location": f"L{i}"})
+            proc_ctx = _proc_at_line(i)
+            if proc_ctx:
+                _add_edge_dedup(proc_ctx, temp_nid, "creates_temp", i)
+
+    # --- Phase 4: Parameter extraction ---
+    for i, line_text in enumerate(source_lines, 1):
+        proc_ctx = _proc_at_line(i)
+        if not proc_ctx:
+            continue
+        for m in _PARAM_RE.finditer(line_text):
+            param_name = m.group(1)
+            param_nid = _make_id(proc_ctx, param_name)
+            if param_nid not in seen_ids:
+                seen_ids.add(param_nid)
+                nodes.append({"id": param_nid, "label": param_name,
+                              "file_type": "parameter",
+                              "source_file": str_path, "source_location": f"L{i}"})
+                _add_edge(proc_ctx, param_nid, "has_parameter", i)
+
+    # --- Phase 5: Try tree-sitter for additional standard SQL patterns ---
+    try:
+        import tree_sitter_sql as tssql
+        from tree_sitter import Language, Parser
+
+        language = Language(tssql.language())
+        parser = Parser(language)
+        tree = parser.parse(source)
+        root = tree.root_node
+
+        # Only use AST if it parsed without top-level errors
+        if root.type != "ERROR" and not any(c.type == "ERROR" for c in root.children):
+            def _read(n) -> str:
+                return source[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
+
+            def _obj_name(n) -> str | None:
+                for c in n.children:
+                    if c.type == "object_reference":
+                        return _read(c)
+                return None
+
+            def _walk_ast_refs(node, caller_nid: str) -> None:
+                if node.type in ("from", "join"):
+                    for c in node.children:
+                        if c.type == "relation":
+                            for cc in c.children:
+                                if cc.type == "object_reference":
+                                    tbl = _read(cc)
+                                    if not tbl.startswith(("#", "@")):
+                                        tbl_nid = _get_or_create_table(tbl, c.start_point[0] + 1)
+                                        _add_edge_dedup(caller_nid, tbl_nid, "reads_from",
+                                                        c.start_point[0] + 1)
                 for child in node.children:
-                    if child.type == "add_constraint":
-                        for cc in child.children:
-                            if cc.type != "constraint":
-                                continue
-                            found_ref = False
-                            ref_name: str | None = None
-                            for ccc in cc.children:
-                                if ccc.type == "keyword_references":
-                                    found_ref = True
-                                elif found_ref and ccc.type == "object_reference":
-                                    ref_name = _read(ccc)
-                                    break
-                            if ref_name:
-                                ref_nid = table_nids.get(ref_name.lower())
-                                if not ref_nid:
-                                    ref_nid = _make_id(stem, ref_name)
-                                _add_edge(src_nid, ref_nid, "references", line)
+                    _walk_ast_refs(child, caller_nid)
 
-        for child in node.children:
-            walk(child)
+            def walk_ast(node) -> None:
+                t = node.type
+                line = node.start_point[0] + 1
+                if t == "create_table":
+                    name = _obj_name(node)
+                    if name:
+                        _get_or_create_table(name, line)
+                elif t == "create_view":
+                    name = _obj_name(node)
+                    if name:
+                        nid = _get_or_create_table(name, line)
+                        _walk_ast_refs(node, nid)
+                for child in node.children:
+                    walk_ast(child)
 
-    def _walk_from_refs(node, caller_nid: str, line: int) -> None:
-        """Recursively find FROM/JOIN table references inside a node."""
-        if node.type in ("from", "join"):
-            for c in node.children:
-                if c.type == "relation":
-                    for cc in c.children:
-                        if cc.type == "object_reference":
-                            tbl = _read(cc)
-                            tbl_nid = _make_id(stem, tbl)
-                            _add_edge(caller_nid, tbl_nid, "reads_from",
-                                      c.start_point[0] + 1)
-        for child in node.children:
-            _walk_from_refs(child, caller_nid, line)
-
-    for stmt in root.children:
-        if stmt.type == "statement":
-            for child in stmt.children:
-                walk(child)
+            for stmt in root.children:
+                if stmt.type == "statement":
+                    for child in stmt.children:
+                        walk_ast(child)
+    except ImportError:
+        pass
 
     return {"nodes": nodes, "edges": edges}
+
+
+# ── C# stored procedure call scanner ────────────────────────────────────────
+
+_CS_SP_PREFIX_RE = re.compile(r"\b(DAL_|Form_|Gen_|PU_|V4_)\w+", re.IGNORECASE)
+_CS_EXEC_IN_STRING_RE = re.compile(
+    r"EXEC(?:UTE)?\s+(?:@\w+\s*=\s*)?(\[?[\w.]+\]?(?:\.\[?\w+\]?)*)",
+    re.IGNORECASE,
+)
+_CS_COMMAND_TEXT_RE = re.compile(
+    r'(?:CommandText|SqlCommand|CommandType)\s*[=(]\s*["\']([^"\']+)["\']',
+)
+_CS_EXECUTE_METHOD_RE = re.compile(
+    r'\.\s*(?:Execute|ExecuteNonQuery|ExecuteReader|ExecuteScalar|ExecuteSqlRaw|'
+    r'ExecuteSqlInterpolated|Query|QueryFirst|QuerySingle|QueryMultiple)\s*(?:<[^>]*>)?\s*\(\s*["\']([^"\']+)["\']',
+)
+
+
+def _scan_csharp_sp_refs(path: Path, source: bytes, file_nid: str, stem: str,
+                         class_nids: dict[str, str]) -> tuple[list[dict], list[dict]]:
+    """Scan C# string literals for stored procedure references.
+
+    Returns (nodes, edges) for SP call relationships found in the file.
+    class_nids: mapping of class label → nid from the AST extraction.
+    """
+    str_path = str(path)
+    text = source.decode("utf-8", errors="replace")
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    seen_sp: set[str] = set()
+    seen_edges: set[tuple[str, str]] = set()
+
+    def _find_caller_at_line(line_num: int) -> str | None:
+        """Find the enclosing class for a given line (approximate)."""
+        # Use the last class defined before this line
+        best: str | None = None
+        for nid_label, nid in class_nids.items():
+            best = nid
+        return best or file_nid
+
+    sp_refs: list[tuple[str, int]] = []  # (sp_name, line_number)
+
+    for i, line_text in enumerate(text.splitlines(), 1):
+        # Pattern 1: known SP prefixes
+        for m in _CS_SP_PREFIX_RE.finditer(line_text):
+            sp_refs.append((m.group(0), i))
+
+        # Pattern 2: EXEC inside string
+        for m in _CS_EXEC_IN_STRING_RE.finditer(line_text):
+            sp_refs.append((_normalize_sql_name(m.group(1)), i))
+
+        # Pattern 3: CommandText = "ProcName" or new SqlCommand("ProcName")
+        m = _CS_COMMAND_TEXT_RE.search(line_text)
+        if m:
+            val = m.group(1).strip()
+            if val and not val.upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "SET")):
+                sp_refs.append((_normalize_sql_name(val), i))
+
+        # Pattern 4: .Execute("ProcName", ...) / .ExecuteSqlRaw("EXEC ...")
+        m = _CS_EXECUTE_METHOD_RE.search(line_text)
+        if m:
+            val = m.group(1).strip()
+            exec_m = _CS_EXEC_IN_STRING_RE.search(val)
+            if exec_m:
+                sp_refs.append((_normalize_sql_name(exec_m.group(1)), i))
+            elif not val.upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "SET")):
+                sp_refs.append((_normalize_sql_name(val), i))
+
+    for sp_name, line_num in sp_refs:
+        if not sp_name or len(sp_name) < 3:
+            continue
+        sp_nid = _make_id(sp_name)
+        if sp_nid not in seen_sp:
+            seen_sp.add(sp_nid)
+            nodes.append({"id": sp_nid, "label": f"{sp_name}()",
+                          "file_type": "code",
+                          "source_file": str_path, "source_location": f"L{line_num}"})
+
+        caller = _find_caller_at_line(line_num)
+        edge_key = (caller, sp_nid)
+        if edge_key not in seen_edges:
+            seen_edges.add(edge_key)
+            edges.append({"source": caller, "target": sp_nid, "relation": "calls",
+                          "confidence": "INFERRED", "source_file": str_path,
+                          "source_location": f"L{line_num}", "weight": 0.8})
+
+    return nodes, edges
 
 
 def extract_lua(path: Path) -> dict:
@@ -4089,6 +4322,90 @@ def _resolve_cross_file_imports(
                 walk_imports(child)
 
         walk_imports(tree.root_node)
+
+    return new_edges
+
+
+def _resolve_cross_file_sp_calls(
+    per_file: list[dict],
+    paths: list[Path],
+    all_nodes: list[dict],
+) -> list[dict]:
+    """Cross-file resolution: match C# SP references to SQL procedure nodes.
+
+    Pass 1: build index of all procedure nodes from SQL files (label ending in "()")
+    Pass 2: scan C# files for SP references and create edges to matching SQL procs
+    """
+    # Build SP index from SQL extraction results: normalized name → node_id
+    sp_index: dict[str, str] = {}
+    for result, path in zip(per_file, paths):
+        if path.suffix != ".sql":
+            continue
+        for node in result.get("nodes", []):
+            label = node.get("label", "")
+            if label.endswith("()"):
+                norm = label.rstrip("()").lower()
+                norm = _normalize_sql_name(norm)
+                sp_index[norm.lower()] = node["id"]
+
+    if not sp_index:
+        return []
+
+    # Build class index from C# extraction results
+    cs_class_index: dict[int, dict[str, str]] = {}  # path_idx → {label: nid}
+    for i, (result, path) in enumerate(zip(per_file, paths)):
+        if path.suffix != ".cs":
+            continue
+        classes: dict[str, str] = {}
+        for node in result.get("nodes", []):
+            ft = node.get("file_type", "")
+            label = node.get("label", "")
+            if ft == "code" and not label.endswith(("()", ".cs")):
+                classes[label] = node["id"]
+        cs_class_index[i] = classes
+
+    new_edges: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for i, path in enumerate(paths):
+        if path.suffix != ".cs":
+            continue
+        try:
+            source = path.read_bytes()
+        except Exception:
+            continue
+
+        str_path = str(path)
+        file_nid = _make_id(str_path)
+        classes = cs_class_index.get(i, {})
+
+        sp_nodes, sp_edges = _scan_csharp_sp_refs(
+            path, source, file_nid, _file_stem(path), classes
+        )
+
+        # Resolve: match scanned SP names against the SQL sp_index
+        for edge in sp_edges:
+            target_id = edge["target"]
+            # Try to find the SP in the SQL index by matching the label
+            for sp_node in sp_nodes:
+                if sp_node["id"] == target_id:
+                    sp_label = sp_node["label"].rstrip("()").lower()
+                    sp_label_norm = _normalize_sql_name(sp_label)
+                    if sp_label_norm in sp_index:
+                        resolved_target = sp_index[sp_label_norm]
+                        edge_key = (edge["source"], resolved_target)
+                        if edge_key not in seen:
+                            seen.add(edge_key)
+                            new_edges.append({
+                                "source": edge["source"],
+                                "target": resolved_target,
+                                "relation": "calls",
+                                "confidence": "INFERRED",
+                                "source_file": str_path,
+                                "source_location": edge.get("source_location", ""),
+                                "weight": 0.9,
+                            })
+                    break
 
     return new_edges
 
@@ -5922,6 +6239,17 @@ def extract(
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Java cross-file import resolution failed, skipping: %s", exc)
+
+    # Cross-file SQL ↔ C# stored procedure resolution
+    sql_paths = [p for p in paths if p.suffix == ".sql"]
+    cs_paths = [p for p in paths if p.suffix == ".cs"]
+    if sql_paths and cs_paths:
+        try:
+            cross_sp_edges = _resolve_cross_file_sp_calls(per_file, paths, all_nodes)
+            all_edges.extend(cross_sp_edges)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("SQL↔C# cross-file SP resolution failed, skipping: %s", exc)
 
     # Cross-file call resolution for all languages
     # Each extractor saved unresolved calls in raw_calls. Now that we have all

@@ -1240,7 +1240,7 @@ def main() -> None:
     # (e.g. "cursor install --help" was silently installing into Cursor, #821).
     # Exempt: free-text commands (user string may contain these tokens), and
     # "install"/"uninstall" which have their own per-subcommand help handlers.
-    _FREE_TEXT_CMDS = {"query", "explain", "path", "save-result", "install", "uninstall"}
+    _FREE_TEXT_CMDS = {"query", "explain", "path", "save-result", "install", "uninstall", "serve-sse"}
     if cmd not in _FREE_TEXT_CMDS and any(a in {"-h", "--help", "-?"} for a in sys.argv[2:]):
         print(f"Run 'graphify --help' for full usage.")
         return
@@ -2774,6 +2774,21 @@ def main() -> None:
                 f"{merged['output_tokens']:,} out, "
                 f"est. cost (~{backend}): ${cost:.4f}"
             )
+
+    elif cmd == "serve-sse":
+        # graphify serve-sse [--port PORT] [--host HOST] [--graph PATH]
+        import argparse as _ap
+        p = _ap.ArgumentParser(prog="graphify serve-sse")
+        p.add_argument("--port", type=int, default=8080)
+        p.add_argument("--host", default="0.0.0.0")
+        p.add_argument("--graph", default="graphify-out/graph.json")
+        opts = p.parse_args(sys.argv[2:])
+        from graphify.serve import serve_sse
+        try:
+            serve_sse(opts.graph, host=opts.host, port=opts.port)
+        except ImportError as e:
+            print(f"error: {e}", file=sys.stderr)
+            sys.exit(1)
 
     else:
         print(f"error: unknown command '{cmd}'", file=sys.stderr)

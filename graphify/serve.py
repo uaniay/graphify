@@ -413,7 +413,75 @@ def serve(graph_path: str = "graphify-out/graph.json") -> None:
                     "required": ["source", "target"],
                 },
             ),
+            types.Tool(
+                name="read_source",
+                description="Read the actual source code content from a file in the project. Use after get_node or query_graph to inspect the code behind a node. Returns numbered source lines. Provide node_id to auto-resolve file path and line from the graph, or specify file_path directly.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "node_id": {"type": "string", "description": "Node ID - auto-resolves source_file and line from graph"},
+                        "file_path": {"type": "string", "description": "Relative file path (from project root)"},
+                        "start_line": {"type": "integer", "description": "Start line (1-based). Defaults to node's source_location or 1"},
+                        "end_line": {"type": "integer", "description": "End line. Defaults to start_line + context_lines"},
+                        "context_lines": {"type": "integer", "default": 50, "description": "Lines to read around start_line (default 50)"},
+                    },
+                },
+            ),
         ]
+
+    # Resolve project root from graph_path: parent of graphify-out/
+    _project_root = Path(graph_path).resolve().parent.parent
+
+    def _tool_read_source(arguments: dict) -> str:
+        node_id = arguments.get("node_id")
+        file_path = arguments.get("file_path")
+        start_line = arguments.get("start_line")
+        end_line = arguments.get("end_line")
+        context_lines = int(arguments.get("context_lines", 50))
+
+        if node_id:
+            if node_id not in G:
+                return f"Node '{node_id}' not found in graph."
+            d = G.nodes[node_id]
+            file_path = file_path or d.get("source_file", "")
+            if not file_path:
+                return f"Node '{node_id}' has no source_file."
+            loc = d.get("source_location", "")
+            if not start_line and loc:
+                import re as _re
+                m = _re.match(r"L(\d+)", str(loc))
+                if m:
+                    start_line = int(m.group(1))
+
+        if not file_path:
+            return "Provide node_id or file_path."
+
+        resolved = (_project_root / file_path).resolve()
+        if not str(resolved).startswith(str(_project_root)):
+            return "Access denied: path outside project root."
+        if not resolved.exists():
+            return f"File not found: {file_path}"
+        if not resolved.is_file():
+            return f"Not a file: {file_path}"
+
+        try:
+            lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception as e:
+            return f"Error reading file: {e}"
+
+        total = len(lines)
+        if start_line is None:
+            start_line = 1
+        start_line = max(1, start_line)
+
+        if end_line is None:
+            end_line = min(total, start_line + context_lines - 1)
+        end_line = min(total, end_line)
+
+        selected = lines[start_line - 1:end_line]
+        header = f"# {file_path} (lines {start_line}-{end_line} of {total})\n"
+        numbered = "\n".join(f"{start_line + i:4d} | {line}" for i, line in enumerate(selected))
+        return header + numbered
 
     def _tool_query_graph(arguments: dict) -> str:
         question = arguments["question"]
@@ -572,6 +640,7 @@ def serve(graph_path: str = "graphify-out/graph.json") -> None:
         "god_nodes": _tool_god_nodes,
         "graph_stats": _tool_graph_stats,
         "shortest_path": _tool_shortest_path,
+        "read_source": _tool_read_source,
     }
 
     def _load_community_labels() -> dict[int, str]:
@@ -668,3 +737,390 @@ def serve(graph_path: str = "graphify-out/graph.json") -> None:
 if __name__ == "__main__":
     graph_path = sys.argv[1] if len(sys.argv) > 1 else "graphify-out/graph.json"
     serve(graph_path)
+
+
+def serve_sse(graph_path: str = "graphify-out/graph.json", host: str = "0.0.0.0", port: int = 8080) -> None:
+    """Start the MCP server with Streamable HTTP transport. Requires: pip install mcp uvicorn starlette.
+
+    Usage:
+        graphify serve-sse [--port 8080] [--graph path/to/graph.json]
+    """
+    try:
+        from mcp.server import Server
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        from mcp import types
+        from mcp.types import AnyUrl
+        from starlette.applications import Starlette
+        from starlette.routing import Mount
+        import uvicorn
+    except ImportError as e:
+        missing = []
+        try:
+            import mcp
+        except ImportError:
+            missing.append("mcp")
+        try:
+            import starlette
+        except ImportError:
+            missing.append("starlette")
+        try:
+            import uvicorn
+        except ImportError:
+            missing.append("uvicorn")
+        raise ImportError(
+            f"Missing dependencies for SSE: {', '.join(missing)}. "
+            f"Install with: pip install {' '.join(missing)}"
+        ) from e
+
+    G = _load_graph(graph_path)
+    communities = _communities_from_graph(G)
+
+    server = Server("graphify")
+    session_manager = StreamableHTTPSessionManager(app=server, stateless=True)
+
+    @server.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        return [
+            types.Tool(
+                name="query_graph",
+                description="Query the knowledge graph with natural language. Returns relevant nodes and edges.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "Natural language question about the codebase"},
+                        "mode": {"type": "string", "enum": ["bfs", "dfs"], "default": "bfs", "description": "Traversal mode"},
+                        "depth": {"type": "integer", "default": 3, "description": "Traversal depth (max 6)"},
+                        "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
+                        "context_filter": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional explicit edge-context filter, e.g. ['call', 'field']",
+                        },
+                    },
+                    "required": ["question"],
+                },
+            ),
+            types.Tool(
+                name="get_node",
+                description="Get full details for a specific node by label or ID.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"label": {"type": "string", "description": "Node label or ID to look up"}},
+                    "required": ["label"],
+                },
+            ),
+            types.Tool(
+                name="get_neighbors",
+                description="Get all direct neighbors of a node with edge details.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "relation_filter": {"type": "string", "description": "Optional: filter by relation type"},
+                    },
+                    "required": ["label"],
+                },
+            ),
+            types.Tool(
+                name="get_community",
+                description="Get all nodes in a community by community ID.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"community_id": {"type": "integer", "description": "Community ID (0-indexed by size)"}},
+                    "required": ["community_id"],
+                },
+            ),
+            types.Tool(
+                name="god_nodes",
+                description="Return the most connected nodes - the core abstractions of the knowledge graph.",
+                inputSchema={"type": "object", "properties": {"top_n": {"type": "integer", "default": 10}}},
+            ),
+            types.Tool(
+                name="graph_stats",
+                description="Return summary statistics: node count, edge count, communities, confidence breakdown.",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            types.Tool(
+                name="shortest_path",
+                description="Find the shortest path between two concepts in the knowledge graph.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "description": "Source concept label or keyword"},
+                        "target": {"type": "string", "description": "Target concept label or keyword"},
+                        "max_hops": {"type": "integer", "default": 8, "description": "Maximum hops to consider"},
+                    },
+                    "required": ["source", "target"],
+                },
+            ),
+            types.Tool(
+                name="read_source",
+                description="Read the actual source code content from a file in the project. Use after get_node or query_graph to inspect the code behind a node. Returns numbered source lines. Provide node_id to auto-resolve file path and line from the graph, or specify file_path directly.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "node_id": {"type": "string", "description": "Node ID - auto-resolves source_file and line from graph"},
+                        "file_path": {"type": "string", "description": "Relative file path (from project root)"},
+                        "start_line": {"type": "integer", "description": "Start line (1-based). Defaults to node's source_location or 1"},
+                        "end_line": {"type": "integer", "description": "End line. Defaults to start_line + context_lines"},
+                        "context_lines": {"type": "integer", "default": 50, "description": "Lines to read around start_line (default 50)"},
+                    },
+                },
+            ),
+        ]
+
+    # Resolve project root from graph_path: parent of graphify-out/
+    _project_root = Path(graph_path).resolve().parent.parent
+
+    def _tool_read_source(arguments: dict) -> str:
+        node_id = arguments.get("node_id")
+        file_path = arguments.get("file_path")
+        start_line = arguments.get("start_line")
+        end_line = arguments.get("end_line")
+        context_lines = int(arguments.get("context_lines", 50))
+
+        if node_id:
+            if node_id not in G:
+                return f"Node '{node_id}' not found in graph."
+            d = G.nodes[node_id]
+            file_path = file_path or d.get("source_file", "")
+            if not file_path:
+                return f"Node '{node_id}' has no source_file."
+            loc = d.get("source_location", "")
+            if not start_line and loc:
+                import re as _re
+                m = _re.match(r"L(\d+)", str(loc))
+                if m:
+                    start_line = int(m.group(1))
+
+        if not file_path:
+            return "Provide node_id or file_path."
+
+        resolved = (_project_root / file_path).resolve()
+        if not str(resolved).startswith(str(_project_root)):
+            return "Access denied: path outside project root."
+        if not resolved.exists():
+            return f"File not found: {file_path}"
+        if not resolved.is_file():
+            return f"Not a file: {file_path}"
+
+        try:
+            lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception as e:
+            return f"Error reading file: {e}"
+
+        total = len(lines)
+        if start_line is None:
+            start_line = 1
+        start_line = max(1, start_line)
+
+        if end_line is None:
+            end_line = min(total, start_line + context_lines - 1)
+        end_line = min(total, end_line)
+
+        selected = lines[start_line - 1:end_line]
+        header = f"# {file_path} (lines {start_line}-{end_line} of {total})\n"
+        numbered = "\n".join(f"{start_line + i:4d} | {line}" for i, line in enumerate(selected))
+        return header + numbered
+
+    def _tool_query_graph(arguments: dict) -> str:
+        question = arguments["question"]
+        mode = arguments.get("mode", "bfs")
+        depth = min(int(arguments.get("depth", 3)), 6)
+        budget = int(arguments.get("token_budget", 2000))
+        context_filter = arguments.get("context_filter")
+        return _query_graph_text(
+            G,
+            question,
+            mode=mode,
+            depth=depth,
+            token_budget=budget,
+            context_filters=context_filter,
+        )
+
+    def _tool_get_node(arguments: dict) -> str:
+        label = arguments["label"].lower()
+        matches = [(nid, d) for nid, d in G.nodes(data=True)
+                   if label in (d.get("label") or "").lower() or label == nid.lower()]
+        if not matches:
+            return f"No node matching '{label}' found."
+        nid, d = matches[0]
+        return "\n".join([
+            f"Node: {sanitize_label(d.get('label', nid))}",
+            f"  ID: {sanitize_label(nid)}",
+            f"  Source: {sanitize_label(str(d.get('source_file', '')))} {sanitize_label(str(d.get('source_location', '')))}",
+            f"  Type: {sanitize_label(str(d.get('file_type', '')))}",
+            f"  Community: {sanitize_label(str(d.get('community', '')))}",
+            f"  Degree: {G.degree(nid)}",
+        ])
+
+    def _tool_get_neighbors(arguments: dict) -> str:
+        label = arguments["label"].lower()
+        rel_filter = arguments.get("relation_filter", "").lower()
+        matches = _find_node(G, label)
+        if not matches:
+            return f"No node matching '{label}' found."
+        nid = matches[0]
+        lines = [f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"]
+        for neighbor in G.neighbors(nid):
+            d = edge_data(G, nid, neighbor)
+            rel = d.get("relation", "")
+            if rel_filter and rel_filter not in rel.lower():
+                continue
+            lines.append(
+                f"  --> {sanitize_label(G.nodes[neighbor].get('label', neighbor))} "
+                f"[{sanitize_label(str(rel))}] [{sanitize_label(str(d.get('confidence', '')))}]"
+            )
+        return "\n".join(lines)
+
+    def _tool_get_community(arguments: dict) -> str:
+        cid = int(arguments["community_id"])
+        nodes = communities.get(cid, [])
+        if not nodes:
+            return f"Community {cid} not found."
+        lines = [f"Community {cid} ({len(nodes)} nodes):"]
+        for n in nodes:
+            d = G.nodes[n]
+            lines.append(
+                f"  {sanitize_label(d.get('label', n))} "
+                f"[{sanitize_label(str(d.get('source_file', '')))}]"
+            )
+        return "\n".join(lines)
+
+    def _tool_god_nodes(arguments: dict) -> str:
+        from .analyze import god_nodes as _god_nodes
+        nodes = _god_nodes(G, top_n=int(arguments.get("top_n", 10)))
+        lines = ["God nodes (most connected):"]
+        lines += [f"  {i}. {n['label']} - {n['degree']} edges" for i, n in enumerate(nodes, 1)]
+        return "\n".join(lines)
+
+    def _tool_graph_stats(_: dict) -> str:
+        confs = [d.get("confidence", "EXTRACTED") for _, _, d in G.edges(data=True)]
+        total = len(confs) or 1
+        return (
+            f"Nodes: {G.number_of_nodes()}\n"
+            f"Edges: {G.number_of_edges()}\n"
+            f"Communities: {len(communities)}\n"
+            f"EXTRACTED: {round(confs.count('EXTRACTED')/total*100)}%\n"
+            f"INFERRED: {round(confs.count('INFERRED')/total*100)}%\n"
+            f"AMBIGUOUS: {round(confs.count('AMBIGUOUS')/total*100)}%\n"
+        )
+
+    def _tool_shortest_path(arguments: dict) -> str:
+        src_scored = _score_nodes(G, [t.lower() for t in arguments["source"].split()])
+        tgt_scored = _score_nodes(G, [t.lower() for t in arguments["target"].split()])
+        if not src_scored:
+            return f"No node matching source '{arguments['source']}' found."
+        if not tgt_scored:
+            return f"No node matching target '{arguments['target']}' found."
+        src_nid, tgt_nid = src_scored[0][1], tgt_scored[0][1]
+        if src_nid == tgt_nid:
+            return (
+                f"'{arguments['source']}' and '{arguments['target']}' both resolved to "
+                f"the same node '{src_nid}'. Use a more specific label or the exact node ID."
+            )
+        max_hops = int(arguments.get("max_hops", 8))
+        try:
+            path_nodes = nx.shortest_path(G, src_nid, tgt_nid)
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return f"No path found between '{G.nodes[src_nid].get('label', src_nid)}' and '{G.nodes[tgt_nid].get('label', tgt_nid)}'."
+        hops = len(path_nodes) - 1
+        if hops > max_hops:
+            return f"Path exceeds max_hops={max_hops} ({hops} hops found)."
+        segments = []
+        for i in range(len(path_nodes) - 1):
+            u, v = path_nodes[i], path_nodes[i + 1]
+            edata = edge_data(G, u, v)
+            rel = edata.get("relation", "")
+            conf = edata.get("confidence", "")
+            conf_str = f" [{conf}]" if conf else ""
+            if i == 0:
+                segments.append(G.nodes[u].get("label", u))
+            segments.append(f"--{rel}{conf_str}--> {G.nodes[v].get('label', v)}")
+        return f"Shortest path ({hops} hops):\n  " + " ".join(segments)
+
+    _handlers = {
+        "query_graph": _tool_query_graph,
+        "get_node": _tool_get_node,
+        "get_neighbors": _tool_get_neighbors,
+        "get_community": _tool_get_community,
+        "god_nodes": _tool_god_nodes,
+        "graph_stats": _tool_graph_stats,
+        "shortest_path": _tool_shortest_path,
+        "read_source": _tool_read_source,
+    }
+
+    def _load_community_labels() -> dict[int, str]:
+        labels_path = Path(graph_path).parent / ".graphify_labels.json"
+        if labels_path.exists():
+            try:
+                return {int(k): v for k, v in json.loads(labels_path.read_text(encoding="utf-8")).items()}
+            except Exception:
+                pass
+        return {cid: f"Community {cid}" for cid in communities}
+
+    @server.list_resources()
+    async def list_resources() -> list[types.Resource]:
+        return [
+            types.Resource(uri=AnyUrl("graphify://report"), name="Graph Report", description="Full GRAPH_REPORT.md", mimeType="text/markdown"),
+            types.Resource(uri=AnyUrl("graphify://stats"), name="Graph Stats", description="Node/edge/community counts", mimeType="text/plain"),
+            types.Resource(uri=AnyUrl("graphify://god-nodes"), name="God Nodes", description="Top 10 most-connected nodes", mimeType="text/plain"),
+            types.Resource(uri=AnyUrl("graphify://questions"), name="Suggested Questions", description="Suggested questions for this codebase", mimeType="text/plain"),
+        ]
+
+    @server.read_resource()
+    async def read_resource(uri: AnyUrl) -> str:
+        uri_str = str(uri)
+        if uri_str == "graphify://report":
+            report_path = Path(graph_path).parent / "GRAPH_REPORT.md"
+            if report_path.exists():
+                return report_path.read_text(encoding="utf-8")
+            return "GRAPH_REPORT.md not found."
+        if uri_str == "graphify://stats":
+            return _tool_graph_stats({})
+        if uri_str == "graphify://god-nodes":
+            return _tool_god_nodes({"top_n": 10})
+        if uri_str == "graphify://questions":
+            try:
+                from graphify.analyze import suggest_questions
+                community_labels = _load_community_labels()
+                questions = suggest_questions(G, communities, community_labels, top_n=10)
+                if not questions:
+                    return "No suggested questions available."
+                lines = ["Suggested questions:"]
+                for q in questions:
+                    lines.append(f"  - {q.get('question', q) if isinstance(q, dict) else q}")
+                return "\n".join(lines)
+            except Exception as exc:
+                return f"Could not generate questions: {exc}"
+        raise ValueError(f"Unknown resource: {uri_str}")
+
+    @server.call_tool()
+    async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+        handler = _handlers.get(name)
+        if not handler:
+            return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+        try:
+            return [types.TextContent(type="text", text=handler(arguments))]
+        except Exception as exc:
+            return [types.TextContent(type="text", text=f"Error executing {name}: {exc}")]
+
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        async with session_manager.run():
+            yield
+
+    app = Starlette(
+        lifespan=lifespan,
+        routes=[
+            Mount("/mcp", app=session_manager.handle_request),
+        ]
+    )
+
+    print(f"[graphify] Streamable HTTP MCP server starting on http://{host}:{port}", file=sys.stderr)
+    print(f"[graphify] MCP endpoint: http://{host}:{port}/mcp", file=sys.stderr)
+    print(f"[graphify] Graph: {graph_path}", file=sys.stderr)
+    uvicorn.run(app, host=host, port=port)
