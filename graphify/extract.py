@@ -2653,14 +2653,43 @@ _TEMP_TABLE_RE = re.compile(
 )
 
 
+def _try_tsql_extractor(path: Path) -> dict | None:
+    """Attempt to use the external tsql-extractor tool (ScriptDom-based) for
+    higher-accuracy T-SQL parsing. Returns None if the tool is not available."""
+    import shutil
+    import subprocess
+    import json as _json
+
+    exe = shutil.which("tsql-extractor")
+    if exe is None:
+        return None
+
+    try:
+        result = subprocess.run(
+            [exe, str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            return None
+        data = _json.loads(result.stdout)
+        if not data.get("nodes") and not data.get("edges"):
+            return None
+        return data
+    except (subprocess.TimeoutExpired, _json.JSONDecodeError, OSError):
+        return None
+
+
 def extract_sql(path: Path) -> dict:
     """Extract tables, views, functions, stored procedures, EXEC calls,
     INSERT/UPDATE/DELETE targets, parameters, and temp tables from .sql files.
 
-    Uses regex-based extraction as the primary strategy since tree-sitter-sql
-    does not support T-SQL (MSSQL) syntax reliably. Falls back to tree-sitter
-    for standard SQL when available and the parse succeeds without errors.
+    When tsql-extractor (ScriptDom-based .NET CLI) is available on PATH, it is
+    used for higher accuracy on T-SQL stored procedures. Otherwise falls back to
+    regex-based extraction with optional tree-sitter for standard SQL.
     """
+    scriptdom_result = _try_tsql_extractor(path)
+    if scriptdom_result is not None:
+        return scriptdom_result
     try:
         source = path.read_bytes()
     except Exception as e:
