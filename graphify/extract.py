@@ -2659,8 +2659,31 @@ def _try_tsql_extractor(path: Path) -> dict | None:
     import shutil
     import subprocess
     import json as _json
+    import os
 
-    exe = shutil.which("tsql-extractor")
+    exe: str | None = None
+
+    # 1. Environment variable override
+    env_exe = os.environ.get("TSQL_EXTRACTOR")
+    if env_exe and Path(env_exe).exists():
+        exe = env_exe
+
+    # 2. Look relative to this source file (editable install / running from repo)
+    if exe is None:
+        local_exe = Path(__file__).resolve().parent.parent / "tools" / "tsql-extractor" / "bin" / "Release" / "net10.0" / "TsqlExtractor"
+        if local_exe.exists():
+            exe = str(local_exe)
+
+    # 3. Look relative to cwd (uv tool install — user runs from project root)
+    if exe is None:
+        cwd_exe = Path.cwd() / "tools" / "tsql-extractor" / "bin" / "Release" / "net10.0" / "TsqlExtractor"
+        if cwd_exe.exists():
+            exe = str(cwd_exe)
+
+    # 4. Fall back to PATH
+    if exe is None:
+        exe = shutil.which("tsql-extractor")
+
     if exe is None:
         return None
 
