@@ -28,7 +28,19 @@ def _norm_ident(name: str) -> str:
 
 
 def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
-    """Extract tables, views, functions, and relationships from .sql files via tree-sitter."""
+    """Extract tables, views, functions, and relationships from .sql files.
+
+    When tsql-extractor (ScriptDom-based .NET CLI) is available, it is used
+    for higher accuracy on T-SQL/SQL Server stored procedures. Otherwise
+    falls back to tree-sitter-based extraction for standard SQL.
+    """
+    # Try ScriptDom-based T-SQL extractor first (only for file-based extraction)
+    if content is None:
+        from graphify.extractors.tsql import try_tsql_extractor
+        tsql_result = try_tsql_extractor(path)
+        if tsql_result is not None:
+            return tsql_result
+
     try:
         import tree_sitter_sql as tssql
         from tree_sitter import Language, Parser

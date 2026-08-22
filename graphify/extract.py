@@ -39,6 +39,7 @@ from graphify.extractors.csharp import (
     _resolve_cross_file_csharp_imports,
     _resolve_csharp_type_references,
 )
+from graphify.extractors.csharp_sp_scanner import resolve_cross_file_sp_calls
 from graphify.extractors.dart import extract_dart  # noqa: F401
 from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm  # noqa: F401
 from graphify.extractors.elixir import extract_elixir  # noqa: F401
@@ -5152,6 +5153,13 @@ def extract(
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("C# cross-file import resolution failed, skipping: %s", exc)
+        # Cross-file SQL ↔ C# stored procedure resolution
+        try:
+            cross_sp_edges = resolve_cross_file_sp_calls(per_file, paths, all_nodes)
+            all_edges.extend(cross_sp_edges)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("C#/SQL stored procedure resolution failed, skipping: %s", exc)
 
     # Cross-file Bash source-backed call resolution: a call to a function defined
     # in a file this one `source`s is left unresolved by the per-file extractor
