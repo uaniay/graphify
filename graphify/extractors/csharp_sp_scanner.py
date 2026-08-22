@@ -44,11 +44,31 @@ def normalize_sp_name(name: str) -> str:
     return name.lower()
 
 
+def _find_method_at_line(
+    line_num: int,
+    method_ranges: dict[str, tuple[int, int]],
+) -> str | None:
+    """Find the method node ID that contains the given line number.
+
+    Args:
+        line_num: The line number to locate (1-indexed)
+        method_ranges: Dict mapping method_nid -> (start_line, end_line)
+
+    Returns:
+        The method node ID if found, None otherwise.
+    """
+    for nid, (start, end) in method_ranges.items():
+        if start <= line_num <= end:
+            return nid
+    return None
+
+
 def scan_sp_refs(
     path: Path,
     source: bytes,
     file_nid: str,
     class_nids: dict[str, str],
+    method_ranges: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Scan C# source for stored procedure references in string literals.
 
@@ -57,6 +77,7 @@ def scan_sp_refs(
         source: File content as bytes
         file_nid: Node ID for the source file
         class_nids: Mapping of class label → node ID from AST extraction
+        method_ranges: Mapping of method_nid -> (start_line, end_line) for precise caller location
 
     Returns:
         Tuple of (nodes, edges) for SP call relationships found.
@@ -69,7 +90,12 @@ def scan_sp_refs(
     seen_edges: set[tuple[str, str]] = set()
 
     def _find_caller(line_num: int) -> str:
-        # Use the last class defined before this line as caller, or file_nid
+        # First try to find the enclosing method using line ranges
+        if method_ranges:
+            method_nid = _find_method_at_line(line_num, method_ranges)
+            if method_nid:
+                return method_nid
+        # Fall back to class level if no method found
         best: str | None = None
         for nid in class_nids.values():
             best = nid
@@ -162,8 +188,9 @@ def resolve_cross_file_sp_calls(
     if not sp_index:
         return []
 
-    # Build class index from C# extraction results
+    # Build class index and method ranges from C# extraction results
     cs_class_index: dict[int, dict[str, str]] = {}
+    cs_method_ranges: dict[int, dict[str, tuple[int, int]]] = {}
     for i, (result, path) in enumerate(zip(per_file, paths)):
         if path.suffix != ".cs":
             continue
@@ -174,6 +201,10 @@ def resolve_cross_file_sp_calls(
             if ft == "code" and not label.endswith(("()", ".cs")):
                 classes[label] = node["id"]
         cs_class_index[i] = classes
+        # Extract method ranges if available
+        method_ranges_data = result.get("csharp_method_ranges")
+        if method_ranges_data and isinstance(method_ranges_data, dict):
+            cs_method_ranges[i] = method_ranges_data.get("ranges", {})
 
     new_edges: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -189,8 +220,9 @@ def resolve_cross_file_sp_calls(
         str_path = str(path)
         file_nid = _make_id(str_path)
         classes = cs_class_index.get(i, {})
+        method_ranges = cs_method_ranges.get(i, {})
 
-        sp_nodes, sp_edges = scan_sp_refs(path, source, file_nid, classes)
+        sp_nodes, sp_edges = scan_sp_refs(path, source, file_nid, classes, method_ranges)
 
         # Resolve: match scanned SP names against the SQL sp_index
         for edge in sp_edges:

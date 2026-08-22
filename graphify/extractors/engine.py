@@ -2337,6 +2337,9 @@ def _extract_generic(
     # the old file-wide table let one method's untypable rebinding poison a
     # same-named, explicitly typed receiver in a different method.
     csharp_field_types: dict[str, dict[str, str]] = {}
+    # C# method line ranges for SP scanner: method_nid -> (start_line, end_line)
+    # Used by csharp_sp_scanner to locate which method contains a stored procedure call.
+    csharp_method_ranges: dict[str, tuple[int, int]] = {}
     csharp_method_scopes: dict[int, tuple[object, str]] = {}
 
     csharp_interface_names: set[str] = set()
@@ -3331,6 +3334,7 @@ def _extract_generic(
                 return
 
             line = node.start_point[0] + 1
+            end_line = node.end_point[0] + 1
             if parent_class_nid:
                 func_nid = _make_id(parent_class_nid, func_name)
                 add_node(func_nid, f".{func_name}()", line)
@@ -3340,6 +3344,9 @@ def _extract_generic(
                 add_node(func_nid, f"{func_name}()", line)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
+            # Record C# method line ranges for SP scanner
+            if config.ts_module == "tree_sitter_c_sharp":
+                csharp_method_ranges[func_nid] = (line, end_line)
             if config.ts_module == "tree_sitter_python":
                 local_bound_names[func_nid] = _python_local_bound_names(node, source)
             elif config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
@@ -4720,6 +4727,9 @@ def _extract_generic(
             result["ts_type_table"] = {"path": str_path, "table": type_table}
         elif config.ts_module == "tree_sitter_cpp":
             result["cpp_type_table"] = {"path": str_path, "table": type_table}
+    # C# method ranges for stored procedure scanner
+    if csharp_method_ranges:
+        result["csharp_method_ranges"] = {"path": str_path, "ranges": csharp_method_ranges}
     return result
 
 def _python_decorator_name(deco_node, source: bytes) -> str | None:
